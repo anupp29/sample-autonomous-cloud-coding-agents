@@ -519,6 +519,47 @@ def resolve_jira_oauth_token(channel_metadata: dict[str, str] | None = None) -> 
     return access
 
 
+def _resolve_llm_settings(
+    *,
+    anthropic_model: str,
+    haiku_model: str,
+    aws_region: str,
+) -> tuple[str, str, str, str | None]:
+    """Resolve model IDs and region for Bedrock or custom ``ANTHROPIC_BASE_URL`` endpoints."""
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+    env_model_raw = os.environ.get("ANTHROPIC_MODEL", "").strip()
+    env_model = os.environ.get("ANTHROPIC_MODEL", "global.anthropic.claude-opus-5-5")
+    env_haiku_raw = os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip()
+    env_haiku = os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "global.anthropic.claude-haiku-5-5")
+    ollama_model = os.environ.get("OLLAMA_MODEL", "").strip()
+
+    if base_url:
+        explicit_model = anthropic_model or env_model_raw or ollama_model
+        resolved_model = explicit_model or env_model
+        resolved_region = aws_region or os.environ.get("AWS_REGION", "").strip() or "local"
+        resolved_haiku = haiku_model or env_haiku_raw or resolved_model
+        missing = (
+            None
+            if explicit_model
+            else "anthropic_model (ANTHROPIC_MODEL or OLLAMA_MODEL) is required when "
+            "ANTHROPIC_BASE_URL is set"
+        )
+        return resolved_model, resolved_haiku, resolved_region, missing
+
+    resolved_model = anthropic_model or env_model or "global.anthropic.claude-opus-5-5"
+    resolved_region = aws_region or os.environ.get("AWS_REGION", "").strip()
+    # Small/fast auxiliary model (WebFetch summarization etc.). Falls back to the
+    # deployed ANTHROPIC_DEFAULT_HAIKU_MODEL env, then the platform default. Must
+    # be a geo-prefixed inference-profile id, not a bare model id (see runner).
+    #
+    # This fallback is a SEPARATE value from the env var the stack injects, which
+    # derives its prefix from the bedrockGeoRegion context key. Only a run with no
+    # env set at all reaches this literal, so the two must be moved together or a
+    # local run silently uses a different geography than a deployed one.
+    resolved_haiku = haiku_model or env_haiku or "global.anthropic.claude-haiku-5-5"
+    return resolved_model, resolved_haiku, resolved_region, None
+
+
 def build_config(
     repo_url: str = "",
     task_description: str = "",
@@ -557,20 +598,15 @@ def build_config(
     resolved_issue_number = issue_number or os.environ.get("ISSUE_NUMBER", "")
     resolved_task_description = task_description or os.environ.get("TASK_DESCRIPTION", "")
     resolved_github_token = github_token or resolve_github_token()
-    resolved_aws_region = aws_region or os.environ.get("AWS_REGION", "")
-    resolved_anthropic_model = anthropic_model or os.environ.get(
-        "ANTHROPIC_MODEL", "global.anthropic.claude-opus-5-5"
-    )
-    # Small/fast auxiliary model (WebFetch summarization etc.). Falls back to the
-    # deployed ANTHROPIC_DEFAULT_HAIKU_MODEL env, then the platform default. Must
-    # be a geo-prefixed inference-profile id, not a bare model id (see runner).
-    #
-    # This fallback is a SEPARATE value from the env var the stack injects, which
-    # derives its prefix from the bedrockGeoRegion context key. Only a run with no
-    # env set at all reaches this literal, so the two must be moved together or a
-    # local run silently uses a different geography than a deployed one.
-    resolved_haiku_model = haiku_model or os.environ.get(
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL", "global.anthropic.claude-haiku-5-5"
+    (
+        resolved_anthropic_model,
+        resolved_haiku_model,
+        resolved_aws_region,
+        llm_error,
+    ) = _resolve_llm_settings(
+        anthropic_model=anthropic_model,
+        haiku_model=haiku_model,
+        aws_region=aws_region,
     )
 
     # Resolve the workflow id (the create-task boundary already pinned it; local
@@ -620,6 +656,8 @@ def build_config(
             errors.append("repo_url is required (e.g., 'owner/repo')")
         if not resolved_github_token:
             errors.append("github_token is required")
+    if llm_error:
+        errors.append(llm_error)
     if not resolved_aws_region:
         errors.append("aws_region is required for Bedrock")
     if is_pr_workflow:

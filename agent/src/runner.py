@@ -171,9 +171,11 @@ def _setup_bedrock_cost_attribution(config: TaskConfig) -> None:
 def _setup_agent_env(config: TaskConfig) -> None:
     """Configure process environment for the Claude Code CLI subprocess.
 
-    Sets Bedrock credentials and strips OTEL auto-instrumentation vars.
+    Routes through Amazon Bedrock by default, or a custom Anthropic Messages API
+    endpoint (such as Ollama) when ``ANTHROPIC_BASE_URL`` is set, and strips
+    OTEL auto-instrumentation vars.
     """
-    os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
     # Claude Code 2.1.311 and later load model settings on Bedrock from a signed
     # file on downloads.claude.ai. A task keeps the model table built into the
     # pinned CLI, as before that release: the platform's DNS allowlist
@@ -186,20 +188,39 @@ def _setup_agent_env(config: TaskConfig) -> None:
     os.environ["GITHUB_TOKEN"] = config.github_token
     os.environ["GH_TOKEN"] = config.github_token
 
-    _setup_bedrock_cost_attribution(config)
     # DO NOT set ANTHROPIC_LOG — any logging level causes the CLI to write to
     # stderr, which fills the OS pipe buffer (64 KB) and deadlocks the
     # single-threaded Node.js CLI process (blocked stderr write prevents stdout
     # writes, while the SDK is waiting on stdout).  The stderr callback in
     # ClaudeAgentOptions cannot drain fast enough to prevent this.
     os.environ.pop("ANTHROPIC_LOG", None)
-    # Small/fast auxiliary model (WebFetch summarization etc.), from config like
-    # ANTHROPIC_MODEL above — resolved from the deployed ANTHROPIC_DEFAULT_HAIKU_MODEL
-    # env (agent.ts) with a platform default in config.py. Must be a cross-region
-    # INFERENCE-PROFILE id (``us.`` prefix): Claude 4.x cannot be invoked on-demand
-    # by bare model id on Bedrock (400 "on-demand throughput isn't supported",
-    # seen on WebFetch's Haiku sub-calls); config.py resolves that default.
-    os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = config.haiku_model
+
+    if base_url:
+        # Custom Anthropic Messages API endpoint (e.g. Ollama): disable Bedrock
+        # mode and Bedrock attribution so Claude Code targets base_url directly.
+        os.environ.pop("CLAUDE_CODE_USE_BEDROCK", None)
+        os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
+        os.environ["ANTHROPIC_BASE_URL"] = base_url
+        os.environ.setdefault("ANTHROPIC_AUTH_TOKEN", "ollama")
+        os.environ.setdefault("ANTHROPIC_API_KEY", "")
+        os.environ.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        env_haiku = os.environ.get("ANTHROPIC_DEFAULT_HAIKU_MODEL", "").strip()
+        haiku_fallback = (
+            config.haiku_model
+            if config.haiku_model != "global.anthropic.claude-haiku-5-5"
+            else config.anthropic_model
+        )
+        os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = env_haiku or haiku_fallback
+    else:
+        os.environ["CLAUDE_CODE_USE_BEDROCK"] = "1"
+        _setup_bedrock_cost_attribution(config)
+        # Small/fast auxiliary model (WebFetch summarization etc.), from config like
+        # ANTHROPIC_MODEL above — resolved from the deployed ANTHROPIC_DEFAULT_HAIKU_MODEL
+        # env (agent.ts) with a platform default in config.py. Must be a cross-region
+        # INFERENCE-PROFILE id (``us.`` prefix): Claude 4.x cannot be invoked on-demand
+        # by bare model id on Bedrock (400 "on-demand throughput isn't supported",
+        # seen on WebFetch's Haiku sub-calls); config.py resolves that default.
+        os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = config.haiku_model
 
     # Strip OTEL auto-instrumentation vars from os.environ so target-repo
     # child processes (mise run build, pytest, semgrep, etc.) don't attempt

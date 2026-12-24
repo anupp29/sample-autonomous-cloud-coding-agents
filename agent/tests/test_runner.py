@@ -540,6 +540,7 @@ class TestSetupAgentEnv:
         # CLAUDE_CODE_USE_BEDROCK and CLAUDE_CODE_MODEL_CATALOG straight to
         # os.environ. Pre-claim them through monkeypatch so its teardown restores
         # them and this test can't leak into order-dependent neighbors (#523).
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
         monkeypatch.setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "")
         monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "")
         monkeypatch.setenv("CLAUDE_CODE_MODEL_CATALOG", "")
@@ -558,6 +559,7 @@ class TestSetupAgentEnv:
         # the pinned CLI, whatever value the process was started with.
         import os
 
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
         monkeypatch.setenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "")
         monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "")
         monkeypatch.setenv("CLAUDE_CODE_MODEL_CATALOG", "on")
@@ -578,6 +580,7 @@ class TestSetupAgentEnv:
             "CLAUDE_CODE_MODEL_CATALOG",
         ):
             monkeypatch.setenv(name, "")
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
         monkeypatch.setenv("OTEL_PYTHON_DISTRO", "aws_distro")
         instrumentation = "/opt/venv/lib/opentelemetry/instrumentation/auto_instrumentation"
@@ -597,11 +600,36 @@ class TestSetupAgentEnv:
             "CLAUDE_CODE_MODEL_CATALOG",
         ):
             monkeypatch.setenv(name, "")
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
         monkeypatch.setenv("PYTHONPATH", "/opt/venv/lib/opentelemetry/instrumentation")
 
         _setup_agent_env(_config())
 
         assert "PYTHONPATH" not in os.environ
+
+    def test_custom_base_url_disables_bedrock_and_routes_haiku_to_local_model(self, monkeypatch):
+        import os
+
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://host.docker.internal:11434")
+        monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+        monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "X-Amzn-Bedrock-Request-Metadata: {}")
+        monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", raising=False)
+
+        config = _config(anthropic_model="qwen2.5-coder:7b", aws_region="local")
+        _setup_agent_env(config)
+
+        assert "CLAUDE_CODE_USE_BEDROCK" not in os.environ
+        assert "ANTHROPIC_CUSTOM_HEADERS" not in os.environ
+        assert os.environ["ANTHROPIC_BASE_URL"] == "http://host.docker.internal:11434"
+        expected_auth = "ollama"
+        assert os.environ["ANTHROPIC_AUTH_TOKEN"] == expected_auth
+        assert os.environ["ANTHROPIC_API_KEY"] == ""
+        assert os.environ["ANTHROPIC_MODEL"] == "qwen2.5-coder:7b"
+        assert os.environ["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "qwen2.5-coder:7b"
+        assert os.environ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
 
     def test_config_default_haiku_model_is_an_inference_profile(self):
         # The platform default (no override) must be a GEO-PREFIXED profile, never a

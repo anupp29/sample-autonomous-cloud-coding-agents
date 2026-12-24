@@ -143,7 +143,10 @@ The `run.sh` script overrides the container's default CMD to run `python /app/sr
 | `AWS_SECRET_ACCESS_KEY` | Conditional† | | Explicit keys, if you are not using CLI-based resolution |
 | `AWS_SESSION_TOKEN` | No | | For temporary credentials |
 | `AWS_PROFILE` | No | | Profile for `aws configure export-credentials` in `run.sh`, or default profile when using the `~/.aws` mount fallback |
-| `ANTHROPIC_MODEL` | No | `global.anthropic.claude-opus-5-5` | Bedrock **inference profile** ID for `InvokeModel` (see [inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)). Must be a geo-prefixed profile ID matching the deployment's `bedrockGeoRegion`, not a bare foundation-model ID — see [Model configuration](../docs/guides/DEVELOPER_GUIDE.md#model-configuration) |
+| `ANTHROPIC_MODEL` | No | `global.anthropic.claude-opus-5-5` | Bedrock **inference profile** ID for `InvokeModel` (see [inference profiles](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)). Must be a geo-prefixed profile ID matching the deployment's `bedrockGeoRegion`, not a bare foundation-model ID — see [Model configuration](../docs/guides/DEVELOPER_GUIDE.md#model-configuration). When `ANTHROPIC_BASE_URL` is set (Ollama), accepts the local model name (e.g. `qwen3:8b`). |
+| `ANTHROPIC_BASE_URL` | No | | Local/custom Anthropic Messages API base URL (e.g. `http://host.docker.internal:11434` for Ollama). Disables Bedrock mode and routes Claude Code directly to that endpoint. |
+| `OLLAMA_MODEL` | No | | Shorthand for local Ollama model name in `run.sh` / `config.py` (implies `http://host.docker.internal:11434` when `ANTHROPIC_BASE_URL` is unset). |
+| `ANTHROPIC_AUTH_TOKEN` | No | `ollama` (when `ANTHROPIC_BASE_URL` is set) | Auth token forwarded to custom `ANTHROPIC_BASE_URL` endpoints. |
 | `MAX_TURNS` | No | `100` | Max agent turns before stopping |
 | `MAX_BUDGET_USD` | No | | **Local batch only** (shell env when running `entrypoint.py` directly). Range 0.01–100; agent stops when the budget is reached. For deployed AgentCore **server** mode and production tasks, set **`max_budget_usd`** on task creation (REST API, CLI `--max-budget`, or Blueprint default); the orchestrator sends it in the `/invocations` JSON body — server mode does not read `MAX_BUDGET_USD` from the environment. |
 | `DRY_RUN` | No | | Set to `1` to validate config and print the length and hash of the prompts without running the agent |
@@ -171,6 +174,9 @@ is no longer in that environment.
 ```bash
 # Dry run — validate config, fetch issue, print the length and hash of the prompts, then exit
 DRY_RUN=1 ./agent/run.sh "owner/repo" 42
+
+# Run locally with Ollama instead of Amazon Bedrock (requires Ollama >= 0.14 on host)
+./agent/run.sh --ollama qwen3:8b "owner/repo" "Add unit tests for the auth module"
 
 # Run with a specific model (overrides the global.anthropic.claude-opus-5-5 default).
 # Must be a geo-prefixed inference profile that IAM grants — see Model configuration.

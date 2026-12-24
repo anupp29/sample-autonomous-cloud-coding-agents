@@ -181,6 +181,34 @@ class TestBuildConfig:
         assert config.repo_url == "owner/repo"
         assert config.task_id == "test-id"
 
+    def test_custom_anthropic_base_url_allows_ollama_without_aws_region(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://host.docker.internal:11434")
+        monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
+        monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+        monkeypatch.delenv("ANTHROPIC_DEFAULT_HAIKU_MODEL", raising=False)
+        monkeypatch.delenv("AWS_REGION", raising=False)
+
+        config = build_config(
+            repo_url="owner/repo",
+            task_description="add unit tests",
+            github_token="ghp_test123",
+        )
+        assert config.anthropic_model == "qwen2.5-coder:7b"
+        assert config.haiku_model == "qwen2.5-coder:7b"
+        assert config.aws_region == "local"
+
+    def test_custom_anthropic_base_url_requires_explicit_model(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://host.docker.internal:11434")
+        monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
+        monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+
+        with pytest.raises(ValueError, match="ANTHROPIC_BASE_URL is set"):
+            build_config(
+                repo_url="owner/repo",
+                task_description="add unit tests",
+                github_token="ghp_test123",
+            )
+
     def test_missing_repo_raises(self):
         with pytest.raises(ValueError, match="repo_url"):
             build_config(

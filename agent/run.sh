@@ -8,15 +8,18 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # ---------------------------------------------------------------------------
 usage() {
     cat <<'EOF'
-Usage: ./agent/run.sh [--server] [--local-events] <owner/repo> [args...]
+Usage: ./agent/run.sh [--server] [--local-events] [--ollama <model>] <owner/repo> [args...]
 
 Modes:
   (default)   Local batch mode — runs the agent, then exits
   --server    Server mode — starts FastAPI on port 8080 (/invocations + /ping)
 
 Flags:
-  --local-events  Connect to DynamoDB Local (port 8000) for progress events.
-                  Requires: mise //agent:local:up (starts it and creates the tables)
+  --local-events    Connect to DynamoDB Local (port 8000) for progress events.
+                    Requires: mise //agent:local:up (starts it and creates the tables)
+  --ollama <model>  Use a local Ollama Anthropic-compatible endpoint instead of
+                    Amazon Bedrock (e.g., --ollama qwen3:8b). Defaults
+                    ANTHROPIC_BASE_URL to http://host.docker.internal:11434.
 
 The second argument (after flags) is auto-detected:
   - If numeric, treated as a GitHub issue number
@@ -27,21 +30,26 @@ In server mode, repo/issue/task args are optional (can be sent via /invocations 
 
 Environment variables (required):
   GITHUB_TOKEN      GitHub Personal Access Token
-  AWS_REGION        AWS region for Bedrock (e.g., us-east-1)
+  AWS_REGION        AWS region for Bedrock (e.g., us-east-1; optional when using Ollama/ANTHROPIC_BASE_URL)
 
 Environment variables (optional):
-  ANTHROPIC_MODEL   Model to use (unset: defer to the agent runtime default)
-  DRY_RUN           Set to 1 to validate config and print the length and hash of the
-                    prompts without running the agent
-  MAX_TURNS         Max agent turns (default: 100)
+  ANTHROPIC_MODEL     Model to use (unset: defer to the agent runtime default)
+  ANTHROPIC_BASE_URL  Custom Anthropic Messages API URL (e.g., http://localhost:11434 for Ollama)
+  OLLAMA_MODEL        Shorthand for Ollama model (implies default Ollama URL if ANTHROPIC_BASE_URL unset)
+  DRY_RUN             Set to 1 to validate config and print the length and hash of the
+                      prompts without running the agent
+  MAX_TURNS           Max agent turns (default: 100)
 
-AWS credentials — pick one method:
+AWS credentials (Bedrock mode) — pick one method:
   Option A: Export AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
   Option B: Mount ~/.aws and set AWS_PROFILE
 
 Examples:
   # Local mode — with issue number
   ./agent/run.sh "myorg/myrepo" 42
+
+  # Local mode — with Ollama instead of Bedrock
+  ./agent/run.sh --ollama qwen3:8b "myorg/myrepo" "Add unit tests"
 
   # Local mode — with task description
   ./agent/run.sh "myorg/myrepo" "Add input validation to the login form"
@@ -81,6 +89,24 @@ while [[ $# -gt 0 ]]; do
             LOCAL_EVENTS=true
             shift
             ;;
+        --ollama)
+            if [[ $# -lt 2 || -z "${2}" ]]; then
+                echo "ERROR: --ollama requires a model name (e.g., --ollama qwen2.5-coder:7b)" >&2
+                exit 1
+            fi
+            ANTHROPIC_MODEL="$2"
+            ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://host.docker.internal:11434}"
+            shift 2
+            ;;
+        --ollama=*)
+            ANTHROPIC_MODEL="${1#--ollama=}"
+            if [[ -z "${ANTHROPIC_MODEL}" ]]; then
+                echo "ERROR: --ollama= requires a non-empty model name" >&2
+                exit 1
+            fi
+            ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://host.docker.internal:11434}"
+            shift
+            ;;
         --help|-h)
             usage
             ;;
@@ -115,11 +141,33 @@ fi
 # ---------------------------------------------------------------------------
 # Validate
 # ---------------------------------------------------------------------------
+if [[ -n "${OLLAMA_MODEL:-}" ]]; then
+    ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-${OLLAMA_MODEL}}"
+    ANTHROPIC_BASE_URL="${ANTHROPIC_BASE_URL:-http://host.docker.internal:11434}"
+fi
+
+CUSTOM_ENDPOINT=false
+CONTAINER_BASE_URL=""
+if [[ -n "${ANTHROPIC_BASE_URL:-}" ]]; then
+    CUSTOM_ENDPOINT=true
+    CONTAINER_BASE_URL="${ANTHROPIC_BASE_URL}"
+    if [[ "${CONTAINER_BASE_URL}" == *"://localhost"* || "${CONTAINER_BASE_URL}" == *"://127.0.0.1"* ]]; then
+        CONTAINER_BASE_URL="${CONTAINER_BASE_URL/\/\/localhost/\/\/host.docker.internal}"
+        CONTAINER_BASE_URL="${CONTAINER_BASE_URL/\/\/127.0.0.1/\/\/host.docker.internal}"
+        echo "  Endpoint:  rewrote localhost/127.0.0.1 -> ${CONTAINER_BASE_URL} for container access"
+    fi
+    if [[ -z "${ANTHROPIC_MODEL:-}" ]]; then
+        echo "ERROR: ANTHROPIC_MODEL (or --ollama <model>) is required when ANTHROPIC_BASE_URL is set" >&2
+        exit 1
+    fi
+    AWS_REGION="${AWS_REGION:-local}"
+fi
+
 if [[ -z "${GITHUB_TOKEN:-}" ]]; then
     echo "ERROR: GITHUB_TOKEN is not set" >&2
     exit 1
 fi
-if [[ -z "${AWS_REGION:-}" ]]; then
+if [[ "$CUSTOM_ENDPOINT" == false && -z "${AWS_REGION:-}" ]]; then
     echo "ERROR: AWS_REGION is not set" >&2
     exit 1
 fi
@@ -135,7 +183,26 @@ RESOLVED_KEY=""
 RESOLVED_SECRET=""
 RESOLVED_TOKEN=""
 
-if [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
+if [[ "$CUSTOM_ENDPOINT" == true ]]; then
+    AWS_CRED_MODE="none"
+    echo "  LLM:       ${ANTHROPIC_MODEL} via ${CONTAINER_BASE_URL}"
+    if command -v curl &>/dev/null && command -v python3 &>/dev/null; then
+        HOST_PROBE_URL="${CONTAINER_BASE_URL/\/\/host.docker.internal/\/\/127.0.0.1}"
+        if TAGS_JSON="$(curl -sf -m 2 "${HOST_PROBE_URL%/}/api/tags" 2>/dev/null)"; then
+            if ! printf '%s' "$TAGS_JSON" | python3 -c '
+import json, sys
+want = sys.argv[1]
+models = [m.get("name", "") for m in json.load(sys.stdin).get("models", [])]
+if want not in models:
+    print(f"ERROR: Model {want!r} is not present in Ollama. Available: {models}", file=sys.stderr)
+    print(f"  Run: ollama pull {want}", file=sys.stderr)
+    sys.exit(1)
+' "${ANTHROPIC_MODEL}"; then
+                exit 1
+            fi
+        fi
+    fi
+elif [[ -n "${AWS_ACCESS_KEY_ID:-}" ]]; then
     AWS_CRED_MODE="explicit"
     RESOLVED_KEY="${AWS_ACCESS_KEY_ID}"
     RESOLVED_SECRET="${AWS_SECRET_ACCESS_KEY}"
@@ -206,10 +273,22 @@ DOCKER_ARGS=(
     --name "$CONTAINER_NAME"
     --cpus=2
     --memory=8g
-    -e "CLAUDE_CODE_USE_BEDROCK=1"
     -e "AWS_REGION=${AWS_REGION}"
     -e "GITHUB_TOKEN=${GITHUB_TOKEN}"
 )
+
+if [[ "$CUSTOM_ENDPOINT" == true ]]; then
+    DOCKER_ARGS+=(
+        --add-host=host.docker.internal:host-gateway
+        -e "ANTHROPIC_BASE_URL=${CONTAINER_BASE_URL}"
+        -e "ANTHROPIC_AUTH_TOKEN=${ANTHROPIC_AUTH_TOKEN:-ollama}"
+        -e "ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}"
+        -e "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
+        -e "ANTHROPIC_DEFAULT_HAIKU_MODEL=${ANTHROPIC_DEFAULT_HAIKU_MODEL:-${ANTHROPIC_MODEL}}"
+    )
+else
+    DOCKER_ARGS+=(-e "CLAUDE_CODE_USE_BEDROCK=1")
+fi
 
 # Repo URL (may be empty in server mode — sent via payload)
 [[ -n "${REPO_URL}" ]] && DOCKER_ARGS+=(-e "REPO_URL=${REPO_URL}")
