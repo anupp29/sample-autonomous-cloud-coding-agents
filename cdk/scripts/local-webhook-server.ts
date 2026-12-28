@@ -29,7 +29,6 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import {
   CreateTableCommand,
@@ -38,13 +37,13 @@ import {
 } from '@aws-sdk/client-dynamodb';
 import {
   CreateSecretCommand,
-  GetSecretValueCommand,
   SecretsManagerClient,
   UpdateSecretCommand,
 } from '@aws-sdk/client-secrets-manager';
 import { PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { App, Stack } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import type { APIGatewayProxyEvent, APIGatewayProxyResult, APIGatewayRequestAuthorizerEvent } from 'aws-lambda';
 import { RepoTable } from '../src/constructs/repo-table';
 import { TaskEventsTable } from '../src/constructs/task-events-table';
@@ -56,7 +55,6 @@ import { WebhookTable } from '../src/constructs/webhook-table';
 const DEFAULT_HTTP_PORT = 3000;
 const HTTP_OK = 200;
 const HTTP_CREATED = 201;
-const HTTP_BAD_REQUEST = 400;
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_FORBIDDEN = 403;
 const HTTP_NOT_FOUND = 404;
@@ -66,13 +64,9 @@ const TABLE_WAIT_SECONDS = 20;
 const SHORT_ID_LEN = 12;
 const DEFAULT_MAX_TURNS = 15;
 const DEFAULT_MAX_CONCURRENT = 10;
-const SIGNATURE_PREFIX = 'sha256=';
 const RADIX_TEN = 10;
 const MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_TRIGGER_LABEL = 'bgagent';
-const NEW_TASK_WORKFLOW = 'coding/new-task-v1';
-const PR_ITERATION_WORKFLOW = 'coding/pr-iteration-v1';
-const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const LOCAL_AGENT_STOP_HINT = 'Autonomous non-interactive mode: do NOT ask questions and do NOT run gh pr create yourself; stop immediately after git commit.';
 
 const TABLE_NAMES = {
@@ -81,10 +75,11 @@ const TABLE_NAMES = {
   events: process.env.TASK_EVENTS_TABLE_NAME || 'local-events',
   concurrency: process.env.USER_CONCURRENCY_TABLE_NAME || 'local-concurrency',
   repos: process.env.REPO_TABLE_NAME || 'local-repos',
+  githubDedup: process.env.GITHUB_WEBHOOK_DEDUP_TABLE_NAME || 'local-gh-dedup',
 } as const;
 
 const GITHUB_TOKEN_SECRET_ARN = process.env.GITHUB_TOKEN_SECRET_ARN || 'bgagent/github-token';
-const WEBHOOK_SECRET_PREFIX = 'bgagent/webhook/';
+const GITHUB_WEBHOOK_SECRET_ARN = process.env.GITHUB_WEBHOOK_SECRET_ARN || 'bgagent/github-issue-webhook';
 
 function configureRuntimeEnv(): void {
   process.env.WEBHOOK_TABLE_NAME = TABLE_NAMES.webhooks;
@@ -92,7 +87,10 @@ function configureRuntimeEnv(): void {
   process.env.TASK_EVENTS_TABLE_NAME = TABLE_NAMES.events;
   process.env.USER_CONCURRENCY_TABLE_NAME = TABLE_NAMES.concurrency;
   process.env.REPO_TABLE_NAME = TABLE_NAMES.repos;
+  process.env.GITHUB_WEBHOOK_DEDUP_TABLE_NAME = TABLE_NAMES.githubDedup;
   process.env.GITHUB_TOKEN_SECRET_ARN = GITHUB_TOKEN_SECRET_ARN;
+  process.env.GITHUB_WEBHOOK_SECRET_ARN = GITHUB_WEBHOOK_SECRET_ARN;
+  process.env.GITHUB_TASK_INSTRUCTION_SUFFIX = process.env.GITHUB_TASK_INSTRUCTION_SUFFIX || LOCAL_AGENT_STOP_HINT;
   process.env.DEPLOYED_COMPUTE_TYPE = process.env.DEPLOYED_COMPUTE_TYPE || 'ecs';
   process.env.RUNTIME_ARN = process.env.RUNTIME_ARN || 'local-docker';
   process.env.MAX_CONCURRENT_TASKS_PER_USER = process.env.MAX_CONCURRENT_TASKS_PER_USER || String(DEFAULT_MAX_CONCURRENT);
@@ -169,6 +167,12 @@ async function ensureEmulatorTables(ddbClient: DynamoDBClient): Promise<void> {
   new TaskEventsTable(stack, 'TaskEventsTable', { tableName: TABLE_NAMES.events });
   new UserConcurrencyTable(stack, 'UserConcurrencyTable', { tableName: TABLE_NAMES.concurrency });
   new RepoTable(stack, 'RepoTable', { tableName: TABLE_NAMES.repos });
+  new dynamodb.Table(stack, 'GitHubWebhookDedupTable', {
+    tableName: TABLE_NAMES.githubDedup,
+    partitionKey: { name: 'dedup_key', type: dynamodb.AttributeType.STRING },
+    billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+    timeToLiveAttribute: 'ttl',
+  });
 
   const tables = Template.fromStack(stack).findResources('AWS::DynamoDB::Table');
   const createdNames: string[] = [];
@@ -296,16 +300,6 @@ function buildWebhookAuthorizerEvent(
   };
 }
 
-function verifyHmacSha256(body: string, secret: string, signature: string): boolean {
-  const expected = crypto.createHmac('sha256', secret).update(body).digest('hex');
-  const provided = signature.startsWith(SIGNATURE_PREFIX) ? signature.slice(SIGNATURE_PREFIX.length) : signature;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(provided, 'hex'));
-  } catch {
-    return false;
-  }
-}
-
 async function readRequestBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -347,123 +341,6 @@ function parseMetricsReport(outputLines: readonly string[]): ContainerMetrics | 
   return undefined;
 }
 
-interface NormalizedGitHubTrigger {
-  readonly repo: string;
-  readonly workflowRef: typeof NEW_TASK_WORKFLOW | typeof PR_ITERATION_WORKFLOW;
-  readonly issueNumber?: number;
-  readonly prNumber?: number;
-  readonly taskDescription: string;
-}
-
-type CommentParser = (body: string | undefined | null) => { readonly triggered: boolean; readonly instruction: string };
-
-function issueHasTriggerLabel(issue: Record<string, unknown>, triggerLabel: string): boolean {
-  const labels = Array.isArray(issue.labels) ? issue.labels : [];
-  return labels.some((entry) => {
-    if (!entry || typeof entry !== 'object') return false;
-    const name = (entry as Record<string, unknown>).name;
-    return typeof name === 'string' && name.trim().toLowerCase() === triggerLabel;
-  });
-}
-
-function normalizeGitHubIssueEvent(
-  repo: string,
-  action: string,
-  payload: Record<string, unknown>,
-  parseCommentTrigger: CommentParser,
-  triggerLabel: string,
-): NormalizedGitHubTrigger | { skipReason: string } | { error: string } {
-  if (action !== 'opened' && action !== 'labeled') {
-    return { skipReason: `ignored issues action '${action}'` };
-  }
-  const issue = payload.issue as Record<string, unknown> | undefined;
-  const num = typeof issue?.number === 'number' ? issue.number : undefined;
-  const title = typeof issue?.title === 'string' ? issue.title : '';
-  const body = typeof issue?.body === 'string' ? issue.body : '';
-  if (!repo || !num || !issue) {
-    return { error: 'Missing repository.full_name or issue.number in GitHub issues payload' };
-  }
-  if (action === 'labeled') {
-    const labelObj = payload.label as Record<string, unknown> | undefined;
-    const addedLabel = typeof labelObj?.name === 'string' ? labelObj.name.trim().toLowerCase() : '';
-    if (addedLabel !== triggerLabel) {
-      return { skipReason: `added label '${addedLabel}' does not match '${triggerLabel}'` };
-    }
-  } else {
-    const mentioned = parseCommentTrigger(`${title}\n${body}`).triggered;
-    if (!mentioned && !issueHasTriggerLabel(issue, triggerLabel)) {
-      return { skipReason: `issue #${num} opened without @bgagent mention or '${triggerLabel}' label` };
-    }
-  }
-  const cleanedBody = parseCommentTrigger(body).instruction || body;
-  return {
-    repo,
-    workflowRef: NEW_TASK_WORKFLOW,
-    issueNumber: num,
-    taskDescription: `Resolve GitHub issue #${num}: ${title}${cleanedBody ? `\n\n${cleanedBody}` : ''}\n\n${LOCAL_AGENT_STOP_HINT}`,
-  };
-}
-
-function normalizeGitHubCommentEvent(
-  repo: string,
-  action: string,
-  payload: Record<string, unknown>,
-  parseCommentTrigger: CommentParser,
-): NormalizedGitHubTrigger | { skipReason: string } | { error: string } {
-  if (action !== 'created') {
-    return { skipReason: `ignored issue_comment action '${action}'` };
-  }
-  const issue = payload.issue as Record<string, unknown> | undefined;
-  const comment = payload.comment as Record<string, unknown> | undefined;
-  const num = typeof issue?.number === 'number' ? issue.number : undefined;
-  const title = typeof issue?.title === 'string' ? issue.title : '';
-  const commentBody = typeof comment?.body === 'string' ? comment.body : '';
-  if (!repo || !num || !commentBody.trim()) {
-    return { error: 'Missing repository.full_name, issue.number, or comment.body in GitHub issue_comment payload' };
-  }
-  const trigger = parseCommentTrigger(commentBody);
-  if (!trigger.triggered) {
-    return { skipReason: 'comment does not tag @bgagent (or is an ABCA bot comment)' };
-  }
-  const isPrComment = Boolean(issue?.pull_request);
-  const instruction = trigger.instruction || `Address issue #${num}: ${title}`;
-  return isPrComment
-    ? {
-      repo,
-      workflowRef: PR_ITERATION_WORKFLOW,
-      prNumber: num,
-      taskDescription: `${instruction}\n\n${LOCAL_AGENT_STOP_HINT}`,
-    }
-    : {
-      repo,
-      workflowRef: NEW_TASK_WORKFLOW,
-      issueNumber: num,
-      taskDescription: `${instruction}\n\n${LOCAL_AGENT_STOP_HINT}`,
-    };
-}
-
-function normalizeGitHubTriggerPayload(
-  eventType: string,
-  payload: Record<string, unknown>,
-  parseCommentTrigger: CommentParser,
-  triggerLabel: string,
-): NormalizedGitHubTrigger | { skipReason: string } | { error: string } {
-  if (eventType === 'ping') {
-    return { skipReason: 'ping' };
-  }
-  const repository = payload.repository as Record<string, unknown> | undefined;
-  const repo = typeof repository?.full_name === 'string' ? repository.full_name : '';
-  const action = typeof payload.action === 'string' ? payload.action : '';
-
-  if (eventType === 'issues') {
-    return normalizeGitHubIssueEvent(repo, action, payload, parseCommentTrigger, triggerLabel);
-  }
-  if (eventType === 'issue_comment') {
-    return normalizeGitHubCommentEvent(repo, action, payload, parseCommentTrigger);
-  }
-  return { skipReason: `ignored event '${eventType || 'unknown'}'` };
-}
-
 function isTunnelProxyRequest(req: http.IncomingMessage): boolean {
   return Boolean(
     req.headers['x-forwarded-for']
@@ -475,9 +352,11 @@ function isTunnelProxyRequest(req: http.IncomingMessage): boolean {
 
 async function main(): Promise<void> {
   const config = loadConfig();
+  process.env.GITHUB_TRIGGER_LABEL = config.githubTriggerLabel;
+  process.env.GITHUB_ISSUE_WEBHOOK_USER_ID = config.userId;
 
-  const { parseCommentTrigger } = await import('../src/handlers/shared/comment-trigger');
   const { makeClient, makeDocClient } = await import('../src/handlers/shared/ua');
+  const { handler: githubIssueWebhook } = await import('../src/handlers/github-issue-webhook');
   const { handler: createWebhook } = await import('../src/handlers/create-webhook');
   const { handler: listWebhooks } = await import('../src/handlers/list-webhooks');
   const { handler: deleteWebhook } = await import('../src/handlers/delete-webhook');
@@ -488,7 +367,6 @@ async function main(): Promise<void> {
   const { handler: getTask } = await import('../src/handlers/get-task');
   const { handler: getTaskEvents } = await import('../src/handlers/get-task-events');
   const { handler: cancelTask } = await import('../src/handlers/cancel-task');
-  const { createTaskCore } = await import('../src/handlers/shared/create-task-core');
   const orch = await import('../src/handlers/shared/orchestrator');
   const { runPreflightChecks } = await import('../src/handlers/shared/preflight');
 
@@ -516,9 +394,13 @@ async function main(): Promise<void> {
     }
   }
 
+  const effectiveGitHubSecret = config.githubWebhookSecret ?? defaultWebhook?.secret;
+  if (effectiveGitHubSecret) {
+    await upsertSecret(smClient, GITHUB_WEBHOOK_SECRET_ARN, effectiveGitHubSecret);
+  }
+
   const runningContainers = new Map<string, string>();
   const activeOrchestrations = new Set<string>();
-  const seenGitHubDeliveries = new Set<string>();
 
   async function spawnContainer(
     taskId: string,
@@ -555,18 +437,41 @@ async function main(): Promise<void> {
 
     return new Promise((resolve) => {
       const child = spawn('docker', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-      const handleChunk = (chunk: Buffer): void => {
-        for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-          if (!line) continue;
-          lines.push(line);
-          if (!line.includes('thinking_tokens') && !line.includes('AGENT Waiting for next message')) {
-            console.log(`[agent:${shortId}] ${line}`);
+      const makeLineReader = (): { push: (chunk: Buffer) => void; flush: () => void } => {
+        let buffer = '';
+        const emitLine = (line: string): void => {
+          const trimmed = line.replace(/\r$/, '');
+          if (!trimmed) return;
+          lines.push(trimmed);
+          if (!trimmed.includes('thinking_tokens') && !trimmed.includes('AGENT Waiting for next message')) {
+            console.log(`[agent:${shortId}] ${trimmed}`);
           }
-        }
+        };
+        return {
+          push: (chunk: Buffer) => {
+            buffer += chunk.toString('utf8');
+            let nl = buffer.indexOf('\n');
+            while (nl !== -1) {
+              emitLine(buffer.slice(0, nl));
+              buffer = buffer.slice(nl + 1);
+              nl = buffer.indexOf('\n');
+            }
+          },
+          flush: () => {
+            if (buffer) {
+              emitLine(buffer);
+              buffer = '';
+            }
+          },
+        };
       };
-      child.stdout.on('data', handleChunk);
-      child.stderr.on('data', handleChunk);
+      const stdoutReader = makeLineReader();
+      const stderrReader = makeLineReader();
+      child.stdout.on('data', stdoutReader.push);
+      child.stderr.on('data', stderrReader.push);
       child.on('close', (code) => {
+        stdoutReader.flush();
+        stderrReader.flush();
         runningContainers.delete(taskId);
         resolve({ exitCode: code ?? 1, metrics: parseMetricsReport(lines) });
       });
@@ -722,89 +627,6 @@ async function main(): Promise<void> {
     await maybeDispatchTask(result);
   }
 
-  async function handleGitHubTrigger(
-    req: http.IncomingMessage,
-    rawBody: string,
-    res: http.ServerResponse,
-  ): Promise<void> {
-    const sig = typeof req.headers['x-hub-signature-256'] === 'string' ? req.headers['x-hub-signature-256'] : '';
-    const webhookId = typeof req.headers['x-webhook-id'] === 'string'
-      ? req.headers['x-webhook-id']
-      : (defaultWebhook?.webhookId ?? '');
-    const deliveryHeader = typeof req.headers['x-github-delivery'] === 'string' ? req.headers['x-github-delivery'] : '';
-    const delivery = UUID_RE.test(deliveryHeader) ? deliveryHeader : undefined;
-
-    if (!sig) {
-      sendJson(res, HTTP_UNAUTHORIZED, { error: 'Missing X-Hub-Signature-256 header' });
-      return;
-    }
-
-    let secret = config.githubWebhookSecret;
-    if (!secret && webhookId) {
-      try {
-        const sec = await smClient.send(new GetSecretValueCommand({ SecretId: `${WEBHOOK_SECRET_PREFIX}${webhookId}` }));
-        secret = sec.SecretString;
-      } catch {
-        secret = undefined;
-      }
-    }
-    if (!secret || !verifyHmacSha256(rawBody, secret, sig)) {
-      sendJson(res, HTTP_UNAUTHORIZED, { error: 'Invalid GitHub webhook signature' });
-      return;
-    }
-
-    if (delivery && seenGitHubDeliveries.has(delivery)) {
-      sendJson(res, HTTP_OK, { ok: true, duplicate_delivery: true, delivery_id: delivery });
-      return;
-    }
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawBody) as Record<string, unknown>;
-    } catch {
-      sendJson(res, HTTP_BAD_REQUEST, { error: 'Invalid JSON body' });
-      return;
-    }
-
-    const eventType = typeof req.headers['x-github-event'] === 'string' ? req.headers['x-github-event'] : '';
-    const normalized = normalizeGitHubTriggerPayload(eventType, parsed, parseCommentTrigger, config.githubTriggerLabel);
-    if ('skipReason' in normalized) {
-      if (delivery) seenGitHubDeliveries.add(delivery);
-      sendJson(res, HTTP_OK, { ok: true, skipped: normalized.skipReason });
-      return;
-    }
-    if ('error' in normalized) {
-      sendJson(res, HTTP_BAD_REQUEST, { error: normalized.error });
-      return;
-    }
-
-    const result = await createTaskCore(
-      {
-        repo: normalized.repo,
-        workflow_ref: normalized.workflowRef,
-        ...(normalized.issueNumber !== undefined ? { issue_number: normalized.issueNumber } : {}),
-        ...(normalized.prNumber !== undefined ? { pr_number: normalized.prNumber } : {}),
-        task_description: normalized.taskDescription,
-      },
-      {
-        userId: config.userId,
-        channelSource: 'webhook',
-        channelMetadata: {
-          ...(webhookId ? { webhook_id: webhookId } : {}),
-          github_event: eventType,
-          ...(delivery ? { github_delivery: delivery } : {}),
-        },
-        idempotencyKey: delivery,
-      },
-      crypto.randomUUID(),
-    );
-    if (delivery && (result.statusCode === HTTP_CREATED || result.statusCode === HTTP_OK)) {
-      seenGitHubDeliveries.add(delivery);
-    }
-    sendLambdaResult(res, result);
-    await maybeDispatchTask(result);
-  }
-
   async function handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const method = (req.method || 'GET').toUpperCase();
     const url = new URL(req.url || '/', `http://127.0.0.1:${config.port}`);
@@ -826,8 +648,13 @@ async function main(): Promise<void> {
       await handleWebhookTaskTrigger(req, rawBody ?? '', url.searchParams, res);
       return;
     }
-    if (method === 'POST' && path === '/v1/github/trigger') {
-      await handleGitHubTrigger(req, rawBody ?? '', res);
+    if (method === 'POST' && (path === '/v1/github/trigger' || path === '/v1/github/issues/webhook')) {
+      const result = await githubIssueWebhook(buildApiEvent('POST', path, req.headers, rawBody ?? '', url.searchParams, {
+        userId: config.userId,
+        ...(defaultWebhook ? { authorizer: { webhookId: defaultWebhook.webhookId } } : {}),
+      }));
+      sendLambdaResult(res, result);
+      await maybeDispatchTask(result);
       return;
     }
 
@@ -917,10 +744,10 @@ async function main(): Promise<void> {
     console.log(`  AWS Emulator:   ${process.env.AWS_ENDPOINT_URL}`);
     console.log(`  Onboarded Repo: ${config.defaultRepos.join(', ')}`);
     console.log(`  Model / Turns:  ${config.modelId} (MAX_TURNS=${config.maxTurns}) via ${config.anthropicBaseUrl}`);
-    console.log(`  GitHub Trigger: http://127.0.0.1:${config.port}/v1/github/trigger (label='${config.githubTriggerLabel}' or @bgagent)`);
+    console.log(`  GitHub Trigger: http://127.0.0.1:${config.port}/v1/github/issues/webhook (alias: /v1/github/trigger, label='${config.githubTriggerLabel}' or @bgagent)`);
     if (defaultWebhook) {
       console.log(`  Webhook ID:     ${defaultWebhook.webhookId}`);
-      console.log(`  Webhook Secret: ${config.githubWebhookSecret ?? defaultWebhook.secret}`);
+      console.log(`  Webhook Secret: ${effectiveGitHubSecret ?? defaultWebhook.secret}`);
     }
     console.log('');
   });
