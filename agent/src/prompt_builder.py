@@ -14,6 +14,7 @@ from config import (
 )
 from post_hooks import DEFAULT_BUILD_COMMAND, DEFAULT_LINT_COMMAND
 from prompts import get_system_prompt
+from prompts.testing import render_testing_guidance
 from sanitization import sanitize_external_content
 from shell import log
 
@@ -69,7 +70,7 @@ def build_system_prompt(
         log("WARN", "System prompt contains {pr_number} placeholder but no pr_number in config")
         system_prompt = system_prompt.replace("{pr_number}", "(unknown)")
 
-    return _append_task_sections(system_prompt, config, overrides)
+    return _append_task_sections(system_prompt, config, overrides, setup=setup)
 
 
 def build_repoless_system_prompt(
@@ -96,8 +97,17 @@ def build_repoless_system_prompt(
     return _append_task_sections(system_prompt, config, overrides)
 
 
-def _append_task_sections(system_prompt: str, config: TaskConfig, overrides: str) -> str:
-    """Append what follows the template in both prompts: overrides, channel, skills."""
+def _append_task_sections(
+    system_prompt: str,
+    config: TaskConfig,
+    overrides: str,
+    *,
+    setup: RepoSetup | None = None,
+) -> str:
+    """Append testing guidance, overrides, channel guidance, and skill fragments."""
+    if not config.read_only and setup is not None:
+        system_prompt += f"\n\n{render_testing_guidance(setup)}"
+
     # Append Blueprint system_prompt_overrides after all placeholder
     # substitutions (avoids double-substitution if overrides contain
     # template placeholders like {repo_url}).

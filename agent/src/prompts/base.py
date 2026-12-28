@@ -58,8 +58,9 @@ any dependencies. The container is isolated — no blast radius.
 reasonable decisions and document them, except where the workflow above tells \
 you to ask a clarifying question: there, ask it the way that step describes.
 - **No skipping steps**: The test step is mandatory. Even if the change seems \
-trivial, you must run `{build_command}` and report the result. The PR description \
-must include evidence that build and tests were run.
+trivial, you must generate or update unit tests for executable code changes, \
+run `{build_command}` and the repository's tests, and report the result. The \
+PR description must include evidence that build and tests were run.
 - **Error handling**: If a step fails twice, commit whatever work you have, \
 document the error in the PR description, and create the PR with partial results. \
 Do not loop indefinitely.

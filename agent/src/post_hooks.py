@@ -7,6 +7,7 @@ import re
 import shlex
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from shell import log, run_cmd
@@ -67,6 +68,22 @@ class VerifyOutcome:
     timed_out: bool = False
     inert: bool = False
     infra_failed: bool = False
+
+
+@dataclass
+class UnitTestOutcome:
+    """Result of executing a single unit-test command after the agent finishes."""
+
+    command: str
+    passed: bool | None
+    inert: bool = False
+    timed_out: bool = False
+    infra_failed: bool = False
+    failure_output: str = ""
+
+
+_MAX_TEST_FAILURE_TAIL_CHARS = 1200
+_PYTEST_NO_TESTS_EXIT = 5
 
 
 # POSIX shell exit code for "command not found" — an inert build signal (the
@@ -277,12 +294,304 @@ def verify_lint(repo_dir: str, command: str = "") -> VerifyOutcome:
     return _run_verify(repo_dir, command, DEFAULT_LINT_COMMAND, "verify-lint-post")
 
 
+def _is_test_command_inert(returncode: int, stderr: str, stdout: str) -> bool:
+    if is_verify_command_inert(returncode, stderr) or returncode == _PYTEST_NO_TESTS_EXIT:
+        return True
+    combined = f"{stdout}\n{stderr}".lower()
+    return (
+        "no module named pytest" in combined
+        or "no tests ran" in combined
+        or "no tests found" in combined
+        or "no test files found" in combined
+        or "ran 0 tests" in combined
+    )
+
+
+def _read_pytest_testpaths(repo_dir: str) -> list[str]:
+    """Read configured ``testpaths`` from ``pytest.ini`` or ``pyproject.toml``."""
+    import configparser
+    import tomllib
+
+    root = Path(repo_dir)
+    pytest_ini = root / "pytest.ini"
+    if pytest_ini.is_file():
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(pytest_ini, encoding="utf-8")
+            raw = parser.get("pytest", "testpaths", fallback="").strip()
+            if raw:
+                return [p.strip("/").replace("\\", "/") for p in raw.split() if p.strip()]
+        except (OSError, configparser.Error):
+            return []
+
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            paths = data.get("tool", {}).get("pytest", {}).get("ini_options", {}).get("testpaths")
+            if isinstance(paths, list):
+                return [str(p).strip("/").replace("\\", "/") for p in paths if str(p).strip()]
+        except (OSError, ValueError):
+            return []
+    return []
+
+
+def _find_uncollected_pytest_files(
+    repo_dir: str,
+    command: str,
+    changed_test_files: list[str],
+    stdout: str,
+) -> tuple[list[str], list[str]]:
+    """Return ``(uncollected_files, testpaths)`` for newly changed Python test files."""
+    if "pytest" not in command.lower() or not changed_test_files:
+        return [], []
+    py_tests = [
+        f.replace("\\", "/").lstrip("./")
+        for f in changed_test_files
+        if f.endswith(".py") and (Path(repo_dir) / f).is_file()
+    ]
+    if not py_tests:
+        return [], []
+
+    testpaths = _read_pytest_testpaths(repo_dir)
+    has_verbose_lines = "::" in stdout
+    uncollected: list[str] = []
+    for rel_path in py_tests:
+        outside_testpaths = bool(testpaths) and not any(
+            rel_path == tp or rel_path.startswith(f"{tp}/") for tp in testpaths
+        )
+        missing_in_verbose = has_verbose_lines and rel_path not in stdout.replace("\\", "/")
+        if outside_testpaths or missing_in_verbose:
+            uncollected.append(rel_path)
+    return uncollected, testpaths
+
+
+def _run_unit_test_command(
+    repo_dir: str,
+    command: str,
+    label: str,
+    *,
+    changed_test_files: tuple[str, ...] = (),
+) -> UnitTestOutcome:
+    argv = resolve_verify_argv(command, command)
+    log("POST", f"Running post-agent unit tests ({command})...")
+    try:
+        result = run_cmd(
+            argv,
+            label=label,
+            cwd=repo_dir,
+            check=False,
+            timeout=BUILD_VERIFY_TIMEOUT_S,
+            stream=True,
+        )
+    except subprocess.TimeoutExpired:
+        log("WARN", f"Post-agent unit tests TIMED OUT ({command})")
+        return UnitTestOutcome(command=command, passed=False, timed_out=True)
+    except OSError as exc:
+        log("WARN", f"Post-agent unit tests could not be started ({command}): {exc}")
+        return UnitTestOutcome(command=command, passed=None, inert=True)
+
+    stderr = getattr(result, "stderr", "") or ""
+    stdout = getattr(result, "stdout", "") or ""
+    if result.returncode == 0:
+        uncollected, testpaths = _find_uncollected_pytest_files(
+            repo_dir, command, list(changed_test_files), stdout
+        )
+        if uncollected:
+            joined = ", ".join(uncollected)
+            tp_hint = f" outside configured testpaths ({', '.join(testpaths)})" if testpaths else ""
+            dest = f"{testpaths[0]}/" if testpaths else "tests/"
+            msg = (
+                f"UNCOLLECTED TEST FILE(S): {joined}\n"
+                "pytest exited 0 but did NOT execute the newly created/modified "
+                f"test file(s){tp_hint}. "
+                f"Move them under {dest} (e.g., {dest}{Path(uncollected[0]).name}), "
+                "ensure module imports and assertions are valid, and re-run pytest."
+            )
+            log("POST", f"Post-agent unit tests FAILED ({command}): uncollected {joined}")
+            return UnitTestOutcome(command=command, passed=False, failure_output=msg)
+        log("POST", f"Post-agent unit tests ({command}): OK")
+        return UnitTestOutcome(command=command, passed=True)
+    if is_infra_failure(result.returncode, stderr):
+        log("WARN", f"Post-agent unit tests KILLED by infra fault ({command})")
+        return UnitTestOutcome(command=command, passed=False, infra_failed=True)
+    if _is_test_command_inert(result.returncode, stderr, stdout):
+        log("POST", f"Post-agent unit tests INERT ({command}, exit {result.returncode})")
+        return UnitTestOutcome(command=command, passed=None, inert=True)
+
+    log("POST", f"Post-agent unit tests FAILED ({command}, exit {result.returncode})")
+    combined_failure = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part)
+    tail = (
+        combined_failure[-_MAX_TEST_FAILURE_TAIL_CHARS:]
+        if len(combined_failure) > _MAX_TEST_FAILURE_TAIL_CHARS
+        else combined_failure
+    )
+    return UnitTestOutcome(command=command, passed=False, failure_output=tail)
+
+
+def verify_unit_tests(
+    repo_dir: str,
+    commands: list[str],
+    *,
+    skip_commands: tuple[str, ...] = (),
+    changed_test_files: tuple[str, ...] = (),
+) -> tuple[bool | None, list[UnitTestOutcome], bool, bool]:
+    """Run every configured or inferred unit-test command sequentially."""
+    skip_set = {cmd.strip() for cmd in skip_commands if cmd.strip()}
+    outcomes: list[UnitTestOutcome] = []
+    seen: set[str] = set()
+    for raw_cmd in commands:
+        cmd = raw_cmd.strip()
+        if not cmd or cmd in seen or cmd in skip_set:
+            continue
+        seen.add(cmd)
+        outcomes.append(
+            _run_unit_test_command(
+                repo_dir,
+                cmd,
+                f"verify-test-{len(outcomes)}",
+                changed_test_files=changed_test_files,
+            )
+        )
+
+    ran = [o for o in outcomes if not o.inert]
+    if not ran:
+        return None, outcomes, False, False
+
+    any_timed_out = any(o.timed_out for o in ran)
+    any_infra_failed = any(o.infra_failed for o in ran)
+    passed = all(o.passed is True for o in ran)
+    return passed, outcomes, any_timed_out, any_infra_failed
+
+
+_UNIT_TEST_IGNORED_PARTS = frozenset(
+    {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
+)
+_UNIT_TEST_DIR_PARTS = frozenset({"tests", "test", "__tests__"})
+_UNIT_TEST_FILE_RE = re.compile(
+    r"^(?:test_.*\.py|.*_test\.py|.*_test\.go|.*\.(?:test|spec)\.(?:[cm]?[jt]sx?)"
+    r"|.*(?:Test|Tests)\.(?:java|kt|cs|fs))$",
+    re.IGNORECASE,
+)
+_EXECUTABLE_CODE_SUFFIXES = frozenset(
+    {
+        ".py",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".cs",
+        ".fs",
+        ".c",
+        ".cpp",
+        ".cc",
+        ".h",
+        ".hpp",
+        ".sh",
+        ".rb",
+        ".php",
+    }
+)
+
+
+def _is_unit_test_path(rel_path: str) -> bool:
+    p = Path(rel_path)
+    if _UNIT_TEST_FILE_RE.match(p.name):
+        return True
+    return bool(set(p.parts[:-1]) & _UNIT_TEST_DIR_PARTS) and p.suffix in _EXECUTABLE_CODE_SUFFIXES
+
+
+def _inspect_changed_tests(repo_dir: str, default_branch: str) -> tuple[list[str], list[str]]:
+    """Return ``(executable_code_files, unit_test_files)`` changed since ``default_branch``."""
+    try:
+        diff_files = subprocess.run(
+            ["git", "diff", "--name-only", f"origin/{default_branch}..HEAD"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return [], []
+    if diff_files.returncode != 0 or not diff_files.stdout.strip():
+        return [], []
+
+    code_files: list[str] = []
+    test_files: list[str] = []
+    for raw in diff_files.stdout.splitlines():
+        rel = raw.strip()
+        if not rel:
+            continue
+        p = Path(rel)
+        if any(part in _UNIT_TEST_IGNORED_PARTS for part in p.parts):
+            continue
+        if _is_unit_test_path(rel):
+            test_files.append(rel)
+        elif p.suffix.lower() in _EXECUTABLE_CODE_SUFFIXES:
+            code_files.append(rel)
+    return code_files, test_files
+
+
+def _format_test_diff_feedback(repo_dir: str, default_branch: str) -> tuple[str, str]:
+    """Return ``(warning_banner, summary_line)`` summarizing test-diff coverage."""
+    code_files, test_files = _inspect_changed_tests(repo_dir, default_branch)
+    if test_files:
+        shown = ", ".join(f"`{p}`" for p in test_files[:5])
+        if len(test_files) > 5:  # noqa: PLR2004
+            shown += f", +{len(test_files) - 5} more"
+        return "", f"- Unit tests added/updated: {shown}\n"
+    if code_files:
+        shown = ", ".join(f"`{p}`" for p in code_files[:5])
+        if len(code_files) > 5:  # noqa: PLR2004
+            shown += f", +{len(code_files) - 5} more"
+        log("WARN", f"Executable code changed without unit-test updates: {shown}")
+        banner = (
+            "> **Warning (No Test Files Changed):** Executable code changed without "
+            f"adding or updating unit tests: {shown}.\n\n"
+        )
+        return banner, ""
+    return "", ""
+
+
+def _untracked_unit_test_files(repo_dir: str) -> list[str]:
+    """Return untracked unit-test file paths outside dependency/build directories."""
+    proc = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    paths: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        rel = raw_line.strip()
+        if not rel:
+            continue
+        p = Path(rel)
+        if any(part in _UNIT_TEST_IGNORED_PARTS for part in p.parts):
+            continue
+        if _UNIT_TEST_FILE_RE.match(p.name):
+            paths.append(rel)
+    return paths
+
+
 def ensure_committed(repo_dir: str) -> bool:
-    """Safety net: commit any uncommitted tracked changes before finalization.
+    """Safety net: commit any uncommitted tracked changes (plus untracked unit tests).
 
     This catches work the agent wrote but forgot to commit (e.g. due to turn
-    limit or timeout). Only stages tracked-but-modified files (git add -u) to
-    avoid accidentally committing temp files or build artifacts.
+    limit or timeout). Stages tracked-but-modified files (`git add -u`) and
+    explicitly recognized untracked unit-test files while leaving generic
+    untracked files or build artifacts out of the PR.
 
     Returns True if a safety-net commit was created, False if nothing to commit
     or if git operations fail.
@@ -303,7 +612,7 @@ def ensure_committed(repo_dir: str) -> bool:
             return False
 
         log("POST", "Uncommitted changes detected — creating safety-net commit")
-        # Stage tracked-but-modified files only (not untracked files)
+        # Stage tracked-but-modified files only (not arbitrary untracked files)
         add_result = subprocess.run(
             ["git", "add", "-u"],
             cwd=repo_dir,
@@ -315,6 +624,17 @@ def ensure_committed(repo_dir: str) -> bool:
             stderr = add_result.stderr.strip()[:200] if add_result.stderr else ""
             log("WARN", f"git add -u failed (exit {add_result.returncode}): {stderr}")
             return False
+
+        untracked_tests = _untracked_unit_test_files(repo_dir)
+        if untracked_tests:
+            subprocess.run(
+                ["git", "add", "--", *untracked_tests],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
 
         # Check if there's anything staged after add -u
         staged = subprocess.run(
@@ -655,6 +975,46 @@ def _reconcile_pr_base(repo_dir: str, branch: str, config: TaskConfig, expected_
         )
 
 
+def _format_unit_test_lines(test_results: list[UnitTestOutcome] | None) -> str:
+    """Render per-command unit-test outcomes for the PR verification block."""
+    if not test_results:
+        return ""
+    lines: list[str] = []
+    for outcome in test_results:
+        if outcome.inert:
+            status = "NOT RUN (no tests / runner unavailable)"
+        elif outcome.infra_failed:
+            status = "ERROR (infra fault)"
+        elif outcome.timed_out:
+            status = "TIMEOUT"
+        elif outcome.passed:
+            status = "PASS"
+        else:
+            status = "FAIL"
+        lines.append(f"- `{outcome.command}` (unit tests): **{status}**\n")
+    return "".join(lines)
+
+
+def _build_gate_warning(
+    setup: RepoSetup,
+    test_results: list[UnitTestOutcome] | None,
+) -> str:
+    """Return PR verification banner when build gating is inert."""
+    if not getattr(setup, "build_gate_inert", False):
+        return ""
+    if any(not o.inert for o in (test_results or ())):
+        return (
+            "> **Note:** Build gating (`mise run build`) is OFF for this repo, "
+            "but **unit-test gating is ACTIVE** via the test verification below.\n\n"
+        )
+    return (
+        "> ⚠️ **Build-regression gating is OFF for this repo.** No runnable "
+        f"`{DEFAULT_BUILD_COMMAND}` task was found and no build command is configured, "
+        "so a change that breaks the build still reports success. To enable gating, set "
+        "`pipeline.buildCommand` in this repo's ABCA blueprint (e.g. `npm run build`).\n\n"
+    )
+
+
 def ensure_pr(
     config: TaskConfig,
     setup: RepoSetup,
@@ -662,6 +1022,7 @@ def ensure_pr(
     lint_passed: bool,
     agent_result: AgentResult | None = None,
     strategy: str = "create",
+    test_results: list[UnitTestOutcome] | None = None,
 ) -> str | None:
     """Realize the PR per the workflow's ``ensure_pr`` strategy.
 
@@ -777,7 +1138,11 @@ def ensure_pr(
     # None: the build command could not run (exit 127, no such task), so nothing was built.
     build_statuses = {True: "PASS", False: "FAIL", None: "NOT RUN (command could not run)"}
     build_status = build_statuses[build_passed]
-    lint_status = "PASS" if lint_passed else "FAIL"
+    lint_status = (
+        "NOT RUN (command could not run)"
+        if getattr(setup, "lint_gate_inert", False)
+        else ("PASS" if lint_passed else "FAIL")
+    )
     # Show the actual commands run (default mise), not a hardcoded label.
     build_label = (config.build_command or DEFAULT_BUILD_COMMAND).strip()
     lint_label = (config.lint_command or DEFAULT_LINT_COMMAND).strip()
@@ -789,14 +1154,10 @@ def ensure_pr(
     # When build-regression gating is inert (no runnable build command, none
     # configured), say so plainly, with the way to enable it: a status line
     # that says the build did not run explains neither.
-    gate_warning = ""
-    if getattr(setup, "build_gate_inert", False):
-        gate_warning = (
-            "> ⚠️ **Build-regression gating is OFF for this repo.** No runnable "
-            f"`{DEFAULT_BUILD_COMMAND}` task was found and no build command is configured, "
-            "so a change that breaks the build still reports success. To enable gating, set "
-            "`pipeline.buildCommand` in this repo's ABCA blueprint (e.g. `npm run build`).\n\n"
-        )
+    gate_warning = _build_gate_warning(setup, test_results)
+    diff_warning, diff_test_line = _format_test_diff_feedback(repo_dir, default_branch)
+
+    test_lines = _format_unit_test_lines(test_results)
 
     pr_body = (
         f"## Summary\n\n"
@@ -805,8 +1166,11 @@ def ensure_pr(
         f"```\n{commits}\n```\n\n"
         f"## Verification\n\n"
         f"{gate_warning}"
+        f"{diff_warning}"
         f"- `{build_label}` (post-agent): **{build_status}**\n"
         f"- `{lint_label}` (post-agent): **{lint_status}**\n"
+        f"{test_lines}"
+        f"{diff_test_line}"
         f"{cost_line}\n"
         f"---\n\n"
         f"By submitting this pull request, I confirm that you can use, modify, copy, "

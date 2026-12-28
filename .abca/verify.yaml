@@ -1,0 +1,6 @@
+abca_testing:
+  unit_tests:
+    - mise //agent:test
+    - mise //cdk:test
+    - mise //cli:test
+    - mise //web:test

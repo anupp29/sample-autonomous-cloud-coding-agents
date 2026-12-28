@@ -73,7 +73,7 @@ const DEFAULT_TRIGGER_LABEL = 'bgagent';
 const NEW_TASK_WORKFLOW = 'coding/new-task-v1';
 const PR_ITERATION_WORKFLOW = 'coding/pr-iteration-v1';
 const UUID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-const LOCAL_AGENT_STOP_HINT = 'Autonomous non-interactive mode: do NOT ask questions and do NOT run gh pr create yourself; stop immediately after git commit.';
+const LOCAL_AGENT_STOP_HINT = 'Autonomous non-interactive mode: do NOT ask questions and do NOT run gh pr create yourself. Before stopping, write/update unit tests in the repo test directory (e.g. tests/), run the mandatory test command from your instructions, verify syntax/tests pass, and commit via git add + git commit in Bash.';
 
 const TABLE_NAMES = {
   webhooks: process.env.WEBHOOK_TABLE_NAME || 'local-webhooks',

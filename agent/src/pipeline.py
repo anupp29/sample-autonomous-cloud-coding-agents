@@ -37,12 +37,15 @@ from linear_reactions import react_task_finished, react_task_started
 from models import AgentResult, HydratedContext, RepoSetup, TaskConfig, TaskResult
 from observability import current_otel_trace_id, task_span
 from post_hooks import (
+    UnitTestOutcome,
     _extract_agent_notes,
+    _inspect_changed_tests,
     ensure_committed,
     ensure_pr,
     reconcile_agent_branch,
     verify_build,
     verify_lint,
+    verify_unit_tests,
 )
 from progress_writer import _ProgressWriter
 from prompt_builder import build_system_prompt, discover_project_config
@@ -690,6 +693,180 @@ def _step_milestone(workflow: Workflow | None, kind: str, phase: str, progress) 
     step = next((s for s in workflow.steps if s.kind == kind), None) if workflow else None
     if step is not None:
         progress.write_agent_milestone(f"step:{step.name or step.kind}:{phase}")
+
+
+def _run_post_agent_unit_tests(
+    setup: RepoSetup,
+    config: TaskConfig,
+    *,
+    workflow_read_only: bool,
+) -> tuple[bool | None, list[UnitTestOutcome], bool, bool]:
+    """Resolve and run repo unit tests after agent edits, discovering newly added tests."""
+    if workflow_read_only or not setup.repo_dir or not os.path.isdir(setup.repo_dir):
+        return None, [], False, False
+
+    from testing_plan import resolve_testing_plan
+
+    post_plan = resolve_testing_plan(
+        setup.repo_dir,
+        trusted_ref=setup.head_sha_before,
+        include_inferred=True,
+    )
+    commands = post_plan.commands or setup.unit_test_commands
+    if not commands:
+        return None, [], False, False
+
+    skip_cmd = config.build_command.strip()
+    _, changed_test_files = _inspect_changed_tests(setup.repo_dir, setup.default_branch)
+    return verify_unit_tests(
+        setup.repo_dir,
+        commands,
+        skip_commands=(skip_cmd,) if skip_cmd else (),
+        changed_test_files=tuple(changed_test_files),
+    )
+
+
+_DEFAULT_TEST_FIX_MAX_RETRIES = 2
+_MAX_TEST_FIX_RETRIES_CEILING = 3
+
+
+def _max_test_fix_retries() -> int:
+    """Return bounded retry budget for post-agent self-healing test fixes."""
+    raw = os.environ.get("ABCA_TEST_FIX_MAX_RETRIES", str(_DEFAULT_TEST_FIX_MAX_RETRIES)).strip()
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_TEST_FIX_MAX_RETRIES
+    return max(0, min(parsed, _MAX_TEST_FIX_RETRIES_CEILING))
+
+
+def _build_unit_test_fix_prompt(
+    outcomes: list[UnitTestOutcome],
+    *,
+    attempt: int,
+    max_retries: int,
+    changed_code_files: list[str] | tuple[str, ...] = (),
+    changed_test_files: list[str] | tuple[str, ...] = (),
+) -> str:
+    """Build a focused self-healing prompt from genuine post-agent test failures."""
+    failed_blocks = []
+    for outcome in outcomes:
+        if outcome.passed is not False or outcome.timed_out or outcome.infra_failed:
+            continue
+        snippet = outcome.failure_output.strip() or "(no stderr/stdout captured)"
+        failed_blocks.append(f"Command: `{outcome.command}`\n```\n{snippet}\n```")
+
+    joined = "\n\n".join(failed_blocks)
+    file_hints: list[str] = []
+    if changed_code_files:
+        file_hints.append(f"- Source: {', '.join(f'`{f}`' for f in changed_code_files)}")
+    if changed_test_files:
+        file_hints.append(f"- Tests: {', '.join(f'`{f}`' for f in changed_test_files)}")
+    files_section = (
+        "\nChanged files on this branch "
+        "(read/edit these exact paths; do NOT invent other filenames):\n"
+        + "\n".join(file_hints)
+        + "\n"
+        if file_hints
+        else ""
+    )
+    return (
+        f"Post-agent test verification failed (self-healing retry {attempt}/{max_retries}).\n\n"
+        f"{files_section}\n"
+        f"{joined}\n\n"
+        "Fix the root cause of every failure above, do NOT weaken/skip/delete assertions, "
+        "do NOT fake downstream dependencies, and do NOT shadow stdlib module names. "
+        "Re-run the failing command(s) and all existing repo test suites until they exit 0, "
+        "then stage and commit your changes via git add + git commit."
+    )
+
+
+def _retry_failed_unit_tests(
+    setup: RepoSetup,
+    config: TaskConfig,
+    *,
+    system_prompt: str,
+    hc: HydratedContext | None,
+    trajectory: _TrajectoryWriter,
+    progress: _ProgressWriter,
+    workflow_read_only: bool,
+    tests_passed: bool | None,
+    test_outcomes: list[UnitTestOutcome],
+    tests_timed_out: bool,
+    tests_infra_failed: bool,
+) -> tuple[bool | None, list[UnitTestOutcome], bool, bool]:
+    """Bounded self-healing loop: fix genuine test failures and re-run all tests."""
+    max_retries = _max_test_fix_retries()
+    if workflow_read_only or max_retries <= 0:
+        return tests_passed, test_outcomes, tests_timed_out, tests_infra_failed
+
+    attempt = 0
+    while (
+        tests_passed is False
+        and not tests_timed_out
+        and not tests_infra_failed
+        and attempt < max_retries
+    ):
+        if _task_is_cancelled(config.task_id):
+            break
+        attempt += 1
+        log(
+            "POST",
+            f"Retrying failed post-agent tests (attempt {attempt}/{max_retries})...",
+        )
+        changed_code_files, changed_test_files = _inspect_changed_tests(
+            setup.repo_dir, setup.default_branch
+        )
+        fix_prompt = _build_unit_test_fix_prompt(
+            test_outcomes,
+            attempt=attempt,
+            max_retries=max_retries,
+            changed_code_files=changed_code_files,
+            changed_test_files=changed_test_files,
+        )
+        try:
+            _execute_agent_step(
+                fix_prompt,
+                system_prompt,
+                config,
+                setup,
+                hc,
+                trajectory,
+                progress,
+            )
+        except Exception as exc:
+            log("WARN", f"Test self-healing retry {attempt}/{max_retries} errored: {exc}")
+            break
+        ensure_committed(setup.repo_dir)
+        (
+            tests_passed,
+            test_outcomes,
+            tests_timed_out,
+            tests_infra_failed,
+        ) = _run_post_agent_unit_tests(
+            setup,
+            config,
+            workflow_read_only=workflow_read_only,
+        )
+    return tests_passed, test_outcomes, tests_timed_out, tests_infra_failed
+
+
+def _merge_unit_test_verdict(
+    *,
+    build_ok: bool,
+    build_timed_out: bool,
+    build_infra_failed: bool,
+    tests_passed: bool | None,
+    tests_timed_out: bool,
+    tests_infra_failed: bool,
+) -> tuple[bool, bool, bool]:
+    """Fold post-agent unit-test outcomes into the overall build verification gate."""
+    next_build_ok = build_ok and (tests_passed is not False)
+    return (
+        next_build_ok,
+        build_timed_out or tests_timed_out,
+        build_infra_failed or tests_infra_failed,
+    )
 
 
 def _starts_with_needs_input_marker(result_text: str | None) -> bool:
@@ -1629,6 +1806,9 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                     # question and made no changes; there is nothing to verify or ship.
                     build_passed = True
                     lint_passed = True
+                    tests_passed = None
+                    tests_timed_out = False
+                    tests_infra_failed = False
                     build_timed_out = False
                     build_inert = False
                     build_infra_failed = False
@@ -1639,6 +1819,9 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                     # Plan-only task: no build/lint/PR gate — the plan IS the deliverable.
                     build_passed = True
                     lint_passed = True
+                    tests_passed = None
+                    tests_timed_out = False
+                    tests_infra_failed = False
                     build_timed_out = False
                     build_inert = False
                     build_infra_failed = False
@@ -1726,6 +1909,32 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                         lint_passed = True
                     else:
                         lint_passed = verify_lint(setup.repo_dir, config.lint_command).passed
+                    (
+                        tests_passed,
+                        test_outcomes,
+                        tests_timed_out,
+                        tests_infra_failed,
+                    ) = _run_post_agent_unit_tests(
+                        setup, config, workflow_read_only=workflow_read_only
+                    )
+                    (
+                        tests_passed,
+                        test_outcomes,
+                        tests_timed_out,
+                        tests_infra_failed,
+                    ) = _retry_failed_unit_tests(
+                        setup,
+                        config,
+                        system_prompt=system_prompt,
+                        hc=hc,
+                        trajectory=trajectory,
+                        progress=progress,
+                        workflow_read_only=workflow_read_only,
+                        tests_passed=tests_passed,
+                        test_outcomes=test_outcomes,
+                        tests_timed_out=tests_timed_out,
+                        tests_infra_failed=tests_infra_failed,
+                    )
                     _step_milestone(_workflow, "ensure_pr", "start", progress)
                     pr_url = ensure_pr(
                         config,
@@ -1734,6 +1943,7 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                         lint_passed,
                         agent_result=agent_result,
                         strategy=ensure_pr_strategy,
+                        test_results=test_outcomes,
                     )
                     post_span.set_attribute("build.passed", build_passed)
                     post_span.set_attribute("lint.passed", lint_passed)
@@ -1776,6 +1986,14 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                 # counted as a regression (conservative).
                 build_before=setup.build_before,
                 lint_before=setup.lint_before,
+            )
+            build_ok, build_timed_out, build_infra_failed = _merge_unit_test_verdict(
+                build_ok=build_ok,
+                build_timed_out=build_timed_out,
+                build_infra_failed=build_infra_failed,
+                tests_passed=tests_passed,
+                tests_timed_out=tests_timed_out,
+                tests_infra_failed=tests_infra_failed,
             )
             overall_status, result_error = _resolve_overall_task_status(
                 agent_result,
@@ -1903,6 +2121,7 @@ def run_task(  # noqa: C901 -- 45, down from 53 when the ceiling of 15 was set; 
                 # gate did not run, and write_terminal then stores no verdict.
                 build_passed=None if build_inert else build_passed,
                 lint_passed=lint_passed,
+                tests_passed=tests_passed,
                 duration_s=round(duration, 1),
                 task_id=config.task_id,
                 disk_before=format_bytes(disk_before),

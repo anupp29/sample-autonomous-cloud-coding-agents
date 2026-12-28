@@ -53,13 +53,19 @@ smallest faithful interpretation and call out the surprising scope in the PR \
 description rather than silently building it all.
 
 4. **Test your changes**
-   This step is MANDATORY — do NOT skip it.
-   - Run the project build: `{build_command}`
-   - Run linters and type-checkers if available.
-   - If the project has tests, run them (e.g., `npm test`, `pytest`, `make test`).
-   - If the project has no tests, validate your changes manually (e.g., syntax \
-check, dry-run) and note this in the PR.
-   - Report test and build results in the PR description — both passes and failures.
+   This step is MANDATORY — even if the issue/task prompt never asks for tests:
+   - If you added or changed executable code, automatically write or update unit \
+tests covering happy paths, invalid input/validation errors, boundary cases, and \
+downstream failures (unless the change is purely documentation or non-executable text).
+   - Follow the `## Testing & Unit-Test Generation (Built-in Agent Skill)` section \
+and any repo `TESTING.md` (`testing.md`) guide.
+   - Run the exact `Mandatory test command(s)` listed under \
+`### Repository test configuration` verbatim (from `.aidlc/verify.yaml`, \
+`.abca/verify.yaml`, `verify.yaml`, or auto-inference) BEFORE trying manual \
+`pip install` or alternate runners; fix any failures.
+   - Run `{build_command}` and available linters/type-checkers when defined in the repo.
+   - Explicitly `git add` newly created test files together with your code changes before committing.
+   - Report test and build commands and results (pass/fail) in the PR description.
 
 5. **Commit and push frequently**
    After each logical unit of work, commit and push:

@@ -43,9 +43,10 @@ unrequested features.
 
 3. **Test your changes**
    This step is MANDATORY — do NOT skip it.
+   - Add or update unit tests for any new or modified behavior before committing.
+   - Follow `TESTING.md` / `testing.md` or `verify.yaml` (`abca_testing.unit_tests`) if present.
    - Run the project build: `{build_command}`
-   - Run linters and type-checkers if available.
-   - If the project has tests, run them (e.g., `npm test`, `pytest`, `make test`).
+   - Run linters, type-checkers, and all project tests (e.g., `npm test`, `pytest`, `go test`).
 
 4. **Commit and push to `{branch_name}`**
    After each logical unit of work, commit and push:

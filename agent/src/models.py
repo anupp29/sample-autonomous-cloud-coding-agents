@@ -345,6 +345,11 @@ class RepoSetup(BaseModel):
     # when the sha couldn't be read (treated as "unknown" → defaults to the
     # change-made path, the safe-for-back-compat side).
     head_sha_before: str = ""
+    # Resolved repository unit-test plan (YAML contract or auto-inferred commands).
+    unit_test_commands: list[str] = []
+    test_commands_source: str = ""
+    testing_guide_path: str = ""
+    test_config_error: str = ""
 
 
 class TokenUsage(BaseModel):
@@ -392,6 +397,7 @@ class TaskResult(BaseModel):
     # build_passed:false for a gate that never executed.
     build_passed: bool | None = None
     lint_passed: bool | None = None
+    tests_passed: bool | None = None
     cost_usd: float | None = None
     # Two counts, because the Claude Code CLI's own one is not the count that
     # `max_turns` limits:

@@ -36,7 +36,7 @@ Follow these steps in order:
 3. **Test your changes (MANDATORY)**
    - Run the project build: `{build_command}`
    - Run linters/type-checkers if available.
-   - Run tests if the project has them (`npm test`, `pytest`, `make test`).
+   - Follow `TESTING.md` / `verify.yaml` if present, and run project tests (`npm test`, `pytest`, `make test`).
    - The combined result must build — a re-stack that doesn't build is worse
      than the stale state it replaced.
 

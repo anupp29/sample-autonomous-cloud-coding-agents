@@ -669,6 +669,32 @@ def _run_baseline(argv: list[str], label: str, repo_dir: str) -> subprocess.Comp
         return subprocess.CompletedProcess(argv, SHELL_COMMAND_NOT_FOUND, "", str(exc))
 
 
+def _resolve_repo_testing_plan(
+    repo_dir: str,
+    head_sha_before: str,
+    notes: list[str],
+):
+    """Discover YAML or inferred unit-test commands and append setup notes."""
+    from testing_plan import resolve_testing_plan
+
+    plan = resolve_testing_plan(repo_dir, trusted_ref=head_sha_before)
+    if plan.testing_guide_path:
+        log("SETUP", f"Testing guide found: {plan.testing_guide_path}")
+        notes.append(f"Testing guide found: {plan.testing_guide_path}")
+    else:
+        log("SETUP", "Using built-in default testing guide (no TESTING.md in repo)")
+    if plan.config_error:
+        log("WARN", f"Testing YAML validation error: {plan.config_error}")
+        notes.append(f"Testing config warning: {plan.config_error}")
+    if plan.commands:
+        joined = ", ".join(plan.commands)
+        log("SETUP", f"Unit test commands ({plan.source}): {joined}")
+        notes.append(f"Unit test commands ({plan.source}): {joined}")
+    else:
+        log("SETUP", "No unit test commands resolved yet")
+    return plan
+
+
 def setup_repo(config: TaskConfig, progress: Any = None) -> RepoSetup:  # noqa: C901 -- 28 when the ceiling of 15 was set; must not grow
     """Clone repo, create branch, configure git auth, run mise install.
 
@@ -1098,6 +1124,8 @@ def setup_repo(config: TaskConfig, progress: Any = None) -> RepoSetup:  # noqa: 
         if head_res.returncode == 0:
             head_sha_before = head_res.stdout.strip()
 
+    test_plan = _resolve_repo_testing_plan(repo_dir, head_sha_before, notes)
+
     return RepoSetup(
         repo_dir=repo_dir,
         branch=branch,
@@ -1108,6 +1136,10 @@ def setup_repo(config: TaskConfig, progress: Any = None) -> RepoSetup:  # noqa: 
         build_gate_inert=build_gate_inert,
         lint_gate_inert=lint_gate_inert,
         head_sha_before=head_sha_before,
+        unit_test_commands=test_plan.commands,
+        test_commands_source=test_plan.source,
+        testing_guide_path=test_plan.testing_guide_path,
+        test_config_error=test_plan.config_error,
     )
 
 

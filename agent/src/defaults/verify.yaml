@@ -1,0 +1,9 @@
+# Built-in fallback testing contract used when a target repository does not
+# ship its own `.abca/verify.yaml`, `.aidlc/verify.yaml`, or `verify.yaml`.
+# Polyglot auto-inference inspects package.json, pyproject.toml, pytest.ini,
+# requirements*.txt, go.mod, Cargo.toml, pom.xml, build.gradle(.kts),
+# *.sln/*.csproj/*.fsproj, and mise.toml to populate runnable unit_tests.
+version: 1
+auto_infer: true
+abca_testing:
+  unit_tests: []
